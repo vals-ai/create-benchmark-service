@@ -1,5 +1,6 @@
 """Tests for the lab-facing /v1/ eval API surface."""
 
+import asyncio
 import json
 from collections.abc import Generator
 from typing import Any
@@ -540,3 +541,49 @@ def test_v1_list_dataset_tasks_404_for_unknown_dataset_in_allowlist(monkeypatch:
                 headers={"x-descope-api-key": "key-acme"},
             )
     assert resp.status_code == 404
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_admitted_evaluation_streams_json_and_reports_late_errors(
+    descope_client: TestClient, monkeypatch: pytest.MonkeyPatch, fails: bool,
+) -> None:
+    async def delayed_evaluation(**_kwargs: Any) -> V1EvalResponse:
+        await asyncio.sleep(0.02)
+        if fails:
+            raise RuntimeError("private provider details")
+        return V1EvalResponse(run_id="run", task_id="task-1", status=V1EvalStatus.EVALUATED, result={"score": 1})
+
+    monkeypatch.setattr("benchmark_service.vals.app.evaluate_submission", delayed_evaluation)
+    monkeypatch.setattr("benchmark_service.vals.evaluation_response.HEARTBEAT_INTERVAL_S", 0.001)
+    response = descope_client.post(
+        "/v1/evaluate",
+        json={"run_id": "run", "task_id": "task-1", "dataset": "default",
+              "payload": {"type": "text", "schema": "stub.text.v1", "data": "2"}},
+        headers={"x-descope-api-key": "key-acme"},
+    )
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/json"
+    assert response.content.startswith(b"\n\n")
+    assert response.json()["status"] == ("error" if fails else "evaluated")
+    assert "private provider details" not in response.text
+    if fails:
+        assert response.json()["errors"]
+    else:
+        assert response.json()["result"] == {"score": 1}
+
+
+def test_immediate_service_rejection_preserves_http_error(
+    descope_client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def reject(**_kwargs: Any) -> V1EvalResponse:
+        raise ValueError("invalid checkpoint turn")
+
+    monkeypatch.setattr("benchmark_service.vals.app.evaluate_submission", reject)
+    response = descope_client.post(
+        "/v1/evaluate",
+        json={"run_id": "run", "task_id": "task-1", "dataset": "default",
+              "payload": {"type": "text", "schema": "stub.text.v1", "data": "2"}},
+        headers={"x-descope-api-key": "key-acme"},
+    )
+    assert response.status_code == 400
+    assert response.json()["detail"] == "invalid checkpoint turn"

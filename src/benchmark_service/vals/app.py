@@ -5,12 +5,13 @@ import logging
 import os
 import re
 from collections import Counter
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from typing import Any, cast
 
 from fastapi import HTTPException, Request, WebSocket
 from fastapi.encoders import jsonable_encoder
+from starlette.responses import StreamingResponse
 
 from benchmark_service import submission_artifacts
 from benchmark_service.app import BenchmarkServiceApp
@@ -42,6 +43,7 @@ from benchmark_service.v1_schemas import (
 )
 
 from benchmark_service.vals import evaluation_quota
+from benchmark_service.vals.evaluation_response import evaluation_response
 from benchmark_service.vals.auth import (
     clear_request_tenant_config,
     close_catalog_client,
@@ -361,18 +363,43 @@ class ValsBenchmarkServiceApp(BenchmarkServiceApp):
             return sanitize_v1_dataset_tasks_response(response)
         return response
 
-    async def _v1_evaluate(self, request: Request, body: V1EvalRequest) -> V1EvalResponse:
+    async def _v1_evaluate(self, request: Request, body: V1EvalRequest) -> V1EvalResponse | StreamingResponse:
         _require_descope_tenant(request.state.tenant)
-        async with self._dataset_scope(request, request.state.tenant, body.dataset, task_id=body.task_id):
-            async with grading_credentials(
-                run_id=body.run_id,
-                task_id=body.task_id,
-                attempt_id=body.attempt_id,
-                email=request.headers.get(EMAIL_HEADER),
-            ):
-                return await self._v1_evaluate_in_scope(request, body)
+        ready = asyncio.Event()
+        started = asyncio.Event()
 
-    async def _v1_evaluate_in_scope(self, request: Request, body: V1EvalRequest) -> V1EvalResponse:
+        async def evaluate() -> V1EvalResponse:
+            try:
+                async with self._dataset_scope(request, request.state.tenant, body.dataset, task_id=body.task_id):
+                    async with grading_credentials(
+                        run_id=body.run_id,
+                        task_id=body.task_id,
+                        attempt_id=body.attempt_id,
+                        email=request.headers.get(EMAIL_HEADER),
+                    ):
+                        return await self._v1_evaluate_in_scope(request, body, ready.set)
+            except Exception as exc:
+                if not started.is_set():
+                    raise
+                logger.exception("Evaluation failed after the response started")
+                if self._sentry is not None:
+                    self._sentry.capture_exception(exc)
+                return self.project_eval_response(
+                    request.state.tenant,
+                    V1EvalResponse(
+                        run_id=body.run_id,
+                        task_id=body.task_id,
+                        status=V1EvalStatus.ERROR,
+                        evaluator_version=self._service_version,
+                        errors=["Evaluation failed after the response started. Contact the service owner."],
+                    ),
+                )
+
+        return await evaluation_response(evaluate(), ready, started)
+
+    async def _v1_evaluate_in_scope(
+        self, request: Request, body: V1EvalRequest, start_response: Callable[[], None]
+    ) -> V1EvalResponse:
         if self._sentry is not None:
             self._sentry.bind_request_context(request.headers, run_id=body.run_id, task_id=body.task_id, dataset=body.dataset)
         tenant = cast(str, request.state.tenant)
@@ -456,6 +483,7 @@ class ValsBenchmarkServiceApp(BenchmarkServiceApp):
                                     status_code=503,
                                     detail="Grading sandbox is not configured; contact the benchmark service owner.",
                                 )
+                            start_response()
                             response = await evaluate_submission(
                                 service=self.service,
                                 run_id=body.run_id,
@@ -476,6 +504,7 @@ class ValsBenchmarkServiceApp(BenchmarkServiceApp):
                                 raise HTTPException(status_code=409, detail=str(exc)) from exc
                             except submission_artifacts.SubmissionArtifactTooLarge as exc:
                                 raise HTTPException(status_code=413, detail=str(exc)) from exc
+                            start_response()
                             response = await collapse_stream(
                                 self.service.evaluate_artifact(
                                     run_id=body.run_id,
@@ -496,6 +525,7 @@ class ValsBenchmarkServiceApp(BenchmarkServiceApp):
                                     artifact_reference,
                                     tenant=tenant,
                                 ) as artifact:
+                                    start_response()
                                     response = await collapse_stream(
                                         self.service.evaluate_materialized_artifact(
                                             tenant=tenant,
@@ -531,6 +561,7 @@ class ValsBenchmarkServiceApp(BenchmarkServiceApp):
                 text=body.payload.data,
             )
             await self.consume_evaluation_request(tenant)
+            start_response()
             response = await evaluate_submission(
                 service=self.service,
                 run_id=body.run_id,

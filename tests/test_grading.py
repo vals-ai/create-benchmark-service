@@ -16,6 +16,8 @@ import pytest
 from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
+from starlette.responses import StreamingResponse
+from starlette.requests import ClientDisconnect
 
 from benchmark_service import (
     ComposeSource,
@@ -28,6 +30,7 @@ from benchmark_service import (
     TargetedSnapshotSource,
     VolumeMount,
 )
+from benchmark_service.v1_schemas import V1EvalResponse
 from benchmark_service.vals import auth as auth_module
 from benchmark_service import grading, submission_artifacts
 from benchmark_service.context import current_tenant
@@ -1578,6 +1581,10 @@ async def test_v1_evaluate_orders_reservation_quota_queue_and_artifact_preflight
             queued_evaluation.cancel()
             await asyncio.gather(queued_evaluation, return_exceptions=True)
         first_response = await first_evaluation
+    if isinstance(first_response, StreamingResponse):
+        chunks = [chunk async for chunk in first_response.body_iterator]
+        payload = b"".join(chunk.encode() if isinstance(chunk, str) else bytes(chunk) for chunk in chunks)
+        first_response = V1EvalResponse.model_validate_json(payload)
     assert first_response.status == V1EvalStatus.EVALUATED
     assert first_response.result == {"resolved": True, "weighted_pass_percentage": 100.0}
 
@@ -1839,3 +1846,94 @@ async def test_v1_grading_of_a_hooks_service_with_eval_sandbox_creates_one_sandb
 
     assert resp.status == V1EvalStatus.EVALUATED
     assert (len(provider.created), service.graded_in, provider.deleted) == (1, ["sandbox-1"], ["sandbox-1"])
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_materialized_heartbeat_owns_file_and_admission_until_cleanup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, disconnect: bool,
+) -> None:
+    from starlette.types import Message
+
+    monkeypatch.setattr("benchmark_service.vals.evaluation_response.HEARTBEAT_INTERVAL_S", 0.001)
+    key = "submission-artifacts/acme/default/external-run-1/task-1/submission.xlsx"
+    reference = SubmissionArtifactReference(key=key, size_bytes=14, etag='"etag-1"')
+    artifact_path = tmp_path / "submission.xlsx"
+    release = asyncio.Event()
+    hook_finished = asyncio.Event()
+
+    class DelayedArtifact(MaterializedArtifactStub):
+        async def evaluate_materialized_artifact(
+            self, *, tenant: str, run_id: str, task_id: str, schema_id: str,
+            artifact: MaterializedSubmissionArtifact, dataset: str | None = None,
+        ) -> AsyncGenerator[StreamChunk, None]:
+            try:
+                assert artifact.path.read_bytes() == b"workbook-bytes"
+                await release.wait()
+                yield StreamResultChunk(type="result", data={"resolved": True})
+            finally:
+                hook_finished.set()
+
+    async def fake_stat(k: str, *, tenant: str) -> SubmissionArtifactReference:
+        assert (k, tenant) == (key, "acme")
+        return reference
+
+    @asynccontextmanager
+    async def materialize(admitted: SubmissionArtifactReference, *, tenant: str):
+        assert admitted is reference and tenant == "acme"
+        artifact_path.write_bytes(b"workbook-bytes")
+        try:
+            yield MaterializedSubmissionArtifact(path=artifact_path, reference=admitted)
+        finally:
+            artifact_path.unlink()
+
+    monkeypatch.setattr(submission_artifacts, "stat", fake_stat)
+    monkeypatch.setattr(submission_artifacts, "materialize", materialize)
+    app = _sandbox_app(monkeypatch, DelayedArtifact)
+    app.service = await DelayedArtifact.create()
+    app._grading_admission = _GradingAdmission(
+        max_concurrency=1, max_queued=0, max_admitted_per_tenant=1, queue_timeout_s=0.01,
+    )
+    request = Request({"type": "http", "headers": []})
+    request.state.tenant = "acme"
+    body = V1EvalRequest(
+        run_id="external-run-1", task_id="task-1", dataset="default",
+        payload=V1Payload(type=V1PayloadType.ARTIFACT, schema="stub.workbook.v1", data=key),
+    )
+    response = await app._v1_evaluate(request, body)
+    assert isinstance(response, StreamingResponse)
+    chunks: list[bytes] = []
+    heartbeats = 0
+
+    async def receive() -> Message:
+        await asyncio.Event().wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        nonlocal heartbeats
+        if message["type"] == "http.response.body":
+            chunk = message.get("body", b"")
+            chunks.append(chunk)
+            if chunk == b"\n":
+                heartbeats += 1
+                assert artifact_path.exists()
+                assert not hook_finished.is_set()
+                with pytest.raises(_GradingCapacityExceeded):
+                    async with app._grading_admission.acquire(("acme", "other-run", "task-1")):
+                        pass
+                if heartbeats == 2:
+                    if disconnect:
+                        raise OSError("client disconnected")
+                    release.set()
+
+    scope = {"type": "http", "asgi": {"spec_version": "2.4"}}
+    if disconnect:
+        with pytest.raises(ClientDisconnect):
+            await asyncio.wait_for(response(scope, receive, send), 1)
+    else:
+        await asyncio.wait_for(response(scope, receive, send), 1)
+        assert json.loads(b"".join(chunks))["result"] == {"resolved": True}
+    assert heartbeats >= 2
+    assert hook_finished.is_set()
+    assert not artifact_path.exists()
+    async with app._grading_admission.acquire(("acme", "next-run", "task-1")):
+        pass
